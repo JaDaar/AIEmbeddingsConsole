@@ -133,7 +133,7 @@ async Task<int> RunSearchAsync(CancellationToken ct)
         return Fail($"Index '{store.Path}' is empty. Run 'add <file-or-folder>' first.");
 
     int top = GetInt("top", 5);
-    float minScore = GetFloat("min-score", 0.5f);
+    float minScore = GetFloat("min-score", 0.7f);
     using var client = await CreateClientAsync(store, forIndexing: false, ct);
     var chunks = store.LoadChunks();
 
@@ -155,7 +155,24 @@ async Task<int> RunSearchAsync(CancellationToken ct)
 
         if (!line.StartsWith(':'))
         {
-            await SearchOnceAsync(client, chunks, line, top, minScore, ct);
+            // Allow "--top n" / "--min-score x" inline; they apply to this query only.
+            var (words, lineOptions) = ParseArgs(line.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+            int lineTop = top;
+            float lineMinScore = minScore;
+            try
+            {
+                if (lineOptions.TryGetValue("top", out string? t)) lineTop = ParseInt("top", t);
+                if (lineOptions.TryGetValue("min-score", out string? m)) lineMinScore = ParseFloat("min-score", m);
+                foreach (string unknown in lineOptions.Keys.Where(k => k is not ("top" or "min-score")))
+                    Console.WriteLine($"Ignoring --{unknown} (only --top and --min-score apply per query).");
+            }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine($"Error: {ex.Message}");
+                continue;
+            }
+            if (words.Count == 0) { Console.WriteLine("Enter a query."); continue; }
+            await SearchOnceAsync(client, chunks, string.Join(' ', words), lineTop, lineMinScore, ct);
             continue;
         }
 
@@ -180,17 +197,29 @@ async Task<int> RunSearchAsync(CancellationToken ct)
                 case ":list":
                     PrintSources(store);
                     continue;
+                case ":min-score" when arg.Length > 0:
+                    minScore = ParseFloat("min-score", arg);
+                    Console.WriteLine($"Minimum score is now {minScore:F3}.");
+                    continue;
+                case ":top" when arg.Length > 0:
+                    top = ParseInt("top", arg);
+                    Console.WriteLine($"Showing up to {top} result(s).");
+                    continue;
                 default:
-                    Console.WriteLine("""
+                    Console.WriteLine($"""
                         :add <file-or-folder>     index more files
                         :remove <file-or-folder>  remove files from the index
                         :refresh                  re-embed changed files, drop deleted ones
                         :list                     show indexed files
+                        :min-score <x>            set the minimum score (now {minScore:F3})
+                        :top <n>                  set the number of results (now {top})
+                        <query> --min-score <x>   override for a single query (--top works too)
                         """);
                     continue;
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException
+                                       or ArgumentException)
         {
             Console.Error.WriteLine($"Error: {ex.Message}");
         }
@@ -440,22 +469,22 @@ static string DocumentPrefix(string model) =>
 static string QueryPrefix(string model) =>
     model.StartsWith("nomic-embed-text", StringComparison.OrdinalIgnoreCase) ? "search_query: " : "";
 
-int GetInt(string name, int defaultValue)
-{
-    if (!options.TryGetValue(name, out string? raw) || raw is null) return defaultValue;
-    return int.TryParse(raw, out int value) && value >= 0
+int GetInt(string name, int defaultValue) =>
+    options.TryGetValue(name, out string? raw) && raw is not null ? ParseInt(name, raw) : defaultValue;
+
+float GetFloat(string name, float defaultValue) =>
+    options.TryGetValue(name, out string? raw) && raw is not null ? ParseFloat(name, raw) : defaultValue;
+
+static int ParseInt(string name, string? raw) =>
+    int.TryParse(raw, out int value) && value >= 0
         ? value
         : throw new ArgumentException($"--{name} must be a non-negative integer (got '{raw}').");
-}
 
-float GetFloat(string name, float defaultValue)
-{
-    if (!options.TryGetValue(name, out string? raw) || raw is null) return defaultValue;
-    return float.TryParse(raw, System.Globalization.NumberStyles.Float,
-                          System.Globalization.CultureInfo.InvariantCulture, out float value)
+static float ParseFloat(string name, string? raw) =>
+    float.TryParse(raw, System.Globalization.NumberStyles.Float,
+                   System.Globalization.CultureInfo.InvariantCulture, out float value)
         ? value
         : throw new ArgumentException($"--{name} must be a number (got '{raw}').");
-}
 
 static Uri ResolveOllamaHost(string? env)
 {
@@ -512,7 +541,8 @@ static void PrintUsage()
         A file named explicitly is indexed whatever its extension, unless it looks binary.
 
         Interactive search commands:
-          :add <path>  :remove <path>  :refresh  :list  :help
+          :add <path>  :remove <path>  :refresh  :list  :min-score <x>  :top <n>  :help
+          Add --min-score or --top after a query to override them for that query only.
 
         Options:
           --db <path>          SQLite index file (default: embeddings.db)
@@ -522,7 +552,7 @@ static void PrintUsage()
           --overlap <n>        Characters of overlap between chunks (default: 150)
           --rebuild            Discard the existing index and re-embed everything
           --top <n>            Number of search results (default: 5)
-          --min-score <x>      Hide results scoring below this (default: 0.5)
+          --min-score <x>      Hide results scoring below this (default: 0.7)
 
         Environment:
           OLLAMA_HOST          Ollama server address (default: http://localhost:11434)
